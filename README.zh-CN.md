@@ -80,7 +80,7 @@
 # docker-compose.yml
 services:
   resin:
-    image: ghcr.io/resinat/resin:latest
+    image: ghcr.io/sheyestherrr/resin:latest
     container_name: resin
     restart: unless-stopped
     environment:
