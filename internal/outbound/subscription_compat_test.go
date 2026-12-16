@@ -15,6 +15,7 @@ import (
 	"github.com/Resinat/Resin/internal/subscription"
 	sbTLS "github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -55,13 +56,13 @@ func TestParsedQUICSubscriptionTLSConfig(t *testing.T) {
 			if options.TLS == nil || !options.TLS.Enabled {
 				t.Fatal("QUIC requires TLS")
 			}
-			tlsConfig, err := sbTLS.NewClient(context.Background(), options.Server, *options.TLS)
+			tlsConfig, err := sbTLS.NewClient(context.Background(), logger.NOP(), options.Server, *options.TLS)
 			if err != nil {
 				t.Fatal(err)
 			}
 			// QUIC asks sing-box for a standard TLS config when connecting.
 			// A uTLS config instead fails here with "unsupported usage for uTLS".
-			if _, err := tlsConfig.Config(); err != nil {
+			if _, err := tlsConfig.STDConfig(); err != nil {
 				t.Fatalf("parsed subscription cannot provide QUIC TLS config: %v", err)
 			}
 		})

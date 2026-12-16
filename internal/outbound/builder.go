@@ -15,7 +15,7 @@ import (
 	"github.com/sagernet/sing-box/include"
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing/common"
+	"github.com/sagernet/sing-box/route"
 	sJson "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
@@ -25,6 +25,8 @@ import (
 type OutboundBuilder interface {
 	Build(rawOptions json.RawMessage) (adapter.Outbound, error)
 }
+
+var errWireGuardUnsupported = errors.New("WireGuard nodes are not supported: sing-box 1.13 removed the WireGuard outbound")
 
 // SingboxBuilderConfig configures SingboxBuilder construction.
 type SingboxBuilderConfig struct {
@@ -46,6 +48,8 @@ type SingboxBuilder struct {
 	logFactory          log.Factory
 	dnsTransportManager *dns.TransportManager
 	dnsRouter           *dns.Router
+	// scope owns the lifecycle of the network manager and DNS services.
+	scope *adapter.Scope
 }
 
 // NewSingboxBuilderWithConfig creates a SingboxBuilder with a complete
@@ -65,27 +69,41 @@ func NewSingboxBuilderWithConfig(cfg SingboxBuilderConfig) (*SingboxBuilder, err
 	}
 	registerSecureDNSTransport(dnsRegistry)
 
-	// --- Service graph (same order as Demos/simple-proxy/main.go) -----------
+	// --- Service graph (same order as sing-box box.New) ---------------------
 
 	// Endpoint Manager
-	endpointMgr := endpoint.NewManager(logger, service.FromContext[adapter.EndpointRegistry](ctx))
+	endpointMgr := endpoint.NewManager(service.FromContext[adapter.EndpointRegistry](ctx))
 	service.MustRegister[adapter.EndpointManager](ctx, endpointMgr)
 
 	// Inbound Manager (required dependency even though unused)
-	inboundMgr := inbound.NewManager(logger, service.FromContext[adapter.InboundRegistry](ctx), endpointMgr)
+	inboundMgr := inbound.NewManager(service.FromContext[adapter.InboundRegistry](ctx), endpointMgr)
 	service.MustRegister[adapter.InboundManager](ctx, inboundMgr)
 
 	// Outbound Manager (sing-box's own manager, for detour resolution)
-	outboundMgr := sbOutbound.NewManager(logger, service.FromContext[adapter.OutboundRegistry](ctx), endpointMgr, "")
+	outboundMgr := sbOutbound.NewManager(service.FromContext[adapter.OutboundRegistry](ctx), endpointMgr, "")
 	service.MustRegister[adapter.OutboundManager](ctx, outboundMgr)
 
 	// DNS Transport Manager
-	dnsTransportMgr := dns.NewTransportManager(logger, service.FromContext[adapter.DNSTransportRegistry](ctx), outboundMgr, secureDNSFailoverTransportTag)
+	dnsTransportMgr := dns.NewTransportManager(service.FromContext[adapter.DNSTransportRegistry](ctx), outboundMgr, secureDNSFailoverTransportTag)
 	service.MustRegister[adapter.DNSTransportManager](ctx, dnsTransportMgr)
 
 	// DNS Router
-	dnsRouter := dns.NewRouter(ctx, logFactory, option.DNSOptions{})
+	dnsRouter, err := dns.NewRouter(ctx, logFactory, option.DNSOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("singbox builder: create DNS router: %w", err)
+	}
 	service.MustRegister[adapter.DNSRouter](ctx, dnsRouter)
+
+	// Network Manager. Dialers and the local DNS transport require it. After
+	// a default interface change it resets the network through the router,
+	// so it gets a private context whose router only resets DNS.
+	networkCtx := service.ExtendContext(ctx)
+	service.MustRegister[adapter.Router](networkCtx, &networkResetRouter{dnsRouter: dnsRouter})
+	networkMgr, err := route.NewNetworkManager(networkCtx, logFactory.NewLogger("network"), option.RouteOptions{}, option.DNSOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("singbox builder: create network manager: %w", err)
+	}
+	service.MustRegister[adapter.NetworkManager](ctx, networkMgr)
 
 	dnsTransportSpecs, err := secureDNSTransportSpecsForUpstreams(cfg.DNSUpstreams)
 	if err != nil {
@@ -97,24 +115,33 @@ func NewSingboxBuilderWithConfig(cfg SingboxBuilderConfig) (*SingboxBuilder, err
 		}
 	}
 
-	// Start DNS Transport Manager lifecycle
-	if err := dnsTransportMgr.Start(adapter.StartStateInitialize); err != nil {
+	if err := dnsTransportMgr.Initialize(func() (adapter.DNSTransport, error) {
+		return nil, errors.New("missing default DNS transport")
+	}); err != nil {
 		return nil, fmt.Errorf("singbox builder: initialize DNS transport manager: %w", err)
 	}
-	if err := dnsTransportMgr.Start(adapter.StartStateStart); err != nil {
-		_ = dnsTransportMgr.Close()
-		return nil, fmt.Errorf("singbox builder: start DNS transport manager: %w", err)
-	}
-
-	// Start DNS Router lifecycle
 	if err := dnsRouter.Initialize(nil); err != nil {
-		_ = dnsTransportMgr.Close()
 		return nil, fmt.Errorf("singbox builder: initialize DNS router: %w", err)
 	}
-	if err := dnsRouter.Start(adapter.StartStateStart); err != nil {
-		_ = dnsRouter.Close()
-		_ = dnsTransportMgr.Close()
-		return nil, fmt.Errorf("singbox builder: start DNS router: %w", err)
+
+	// Run the lifecycle stages. Closing the scope releases every started
+	// component in reverse order.
+	scope := adapter.NewScope(ctx, logger)
+	components := []struct {
+		name      string
+		lifecycle adapter.Lifecycle
+	}{
+		{"network", networkMgr},
+		{"dns-transport", dnsTransportMgr},
+		{"dns-router", dnsRouter},
+	}
+	for _, stage := range adapter.ListStartStages {
+		for _, component := range components {
+			if err := scope.Start(component.name, component.lifecycle, stage); err != nil {
+				_ = scope.Close()
+				return nil, fmt.Errorf("singbox builder: %w", err)
+			}
+		}
 	}
 
 	registry := service.FromContext[adapter.OutboundRegistry](ctx).(*sbOutbound.Registry)
@@ -125,8 +152,27 @@ func NewSingboxBuilderWithConfig(cfg SingboxBuilderConfig) (*SingboxBuilder, err
 		logFactory:          logFactory,
 		dnsTransportManager: dnsTransportMgr,
 		dnsRouter:           dnsRouter,
+		scope:               scope,
 	}, nil
 }
+
+// networkResetRouter is the router seen only by the network manager, which
+// calls ResetNetwork and no other router method.
+type networkResetRouter struct {
+	adapter.Router
+	dnsRouter adapter.DNSRouter
+}
+
+func (r *networkResetRouter) ResetNetwork() { r.dnsRouter.ResetNetwork() }
+
+// scopedOutbound attaches the lifecycle scope of a sing-box outbound. Since
+// sing-box 1.14, outbounds release resources only through that scope.
+type scopedOutbound struct {
+	adapter.Outbound
+	scope *adapter.Scope
+}
+
+func (o *scopedOutbound) Close() error { return o.scope.Close() }
 
 // Build parses rawOptions (a complete sing-box outbound JSON object with
 // type/tag fields) into a real adapter.Outbound and runs it through the
@@ -140,6 +186,15 @@ func (b *SingboxBuilder) BuildWithDetour(rawOptions json.RawMessage, upstream ad
 }
 
 func (b *SingboxBuilder) build(rawOptions json.RawMessage, upstream adapter.Outbound) (adapter.Outbound, error) {
+	// sing-box rejects the removed WireGuard outbound with an unrelated
+	// option parsing error, so report it before parsing.
+	var header struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(rawOptions, &header) == nil && header.Type == "wireguard" {
+		return nil, errWireGuardUnsupported
+	}
+
 	ctx := b.ctx
 	// 1. Parse via official option.Outbound path (strips type/tag, creates
 	//    typed options via OutboundOptionsRegistry + badjson.UnmarshallExcluded).
@@ -198,25 +253,25 @@ func (b *SingboxBuilder) build(rawOptions json.RawMessage, upstream adapter.Outb
 		return nil, fmt.Errorf("create outbound [%s]: %w", outboundConfig.Type, err)
 	}
 
-	// 3. Run lifecycle start stages. On failure, close and return error.
-	for _, stage := range adapter.ListStartStages {
-		if err := adapter.LegacyStart(ob, stage); err != nil {
-			_ = common.Close(ob)
-			return nil, fmt.Errorf("outbound start %s [%s]: %w", stage, outboundConfig.Type, err)
+	// 3. Run lifecycle start stages in a scope owned by this outbound. On
+	//    failure, close the scope and return error.
+	scope := adapter.NewScope(ctx, logger)
+	if lifecycle, ok := ob.(adapter.Lifecycle); ok {
+		for _, stage := range adapter.ListStartStages {
+			if err := lifecycle.Start(stage, scope); err != nil {
+				_ = scope.Close()
+				return nil, fmt.Errorf("outbound start %s [%s]: %w", stage, outboundConfig.Type, err)
+			}
 		}
 	}
 
-	return ob, nil
+	return &scopedOutbound{Outbound: ob, scope: scope}, nil
 }
 
-// Close shuts down the builder's internal DNS services.
+// Close shuts down the builder's network manager and DNS services.
 func (b *SingboxBuilder) Close() error {
-	var errs []error
-	if b.dnsRouter != nil {
-		errs = append(errs, b.dnsRouter.Close())
+	if b.scope == nil {
+		return nil
 	}
-	if b.dnsTransportManager != nil {
-		errs = append(errs, b.dnsTransportManager.Close())
-	}
-	return errors.Join(errs...)
+	return b.scope.Close()
 }

@@ -34,6 +34,9 @@ func (r *outboundRegistryScope) Get(key any) any {
 	}
 	return r.parent.Get(key)
 }
+func (r *outboundRegistryScope) Clone() service.Registry {
+	return &outboundRegistryScope{local: r.local.Clone(), parent: r.parent}
+}
 
 type detourManager struct {
 	adapter.OutboundManager

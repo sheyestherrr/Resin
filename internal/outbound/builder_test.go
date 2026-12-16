@@ -430,13 +430,31 @@ func TestSingboxBuilder_ParseShadowsocks(t *testing.T) {
 		t.Fatalf("Build(shadowsocks) error: %v", err)
 	}
 
-	// Should implement io.Closer (sing-box outbounds do)
+	// Should implement io.Closer (closes the outbound lifecycle scope)
 	closer, ok := ob.(io.Closer)
 	if !ok {
 		t.Fatal("expected outbound to implement io.Closer")
 	}
 	if err := closer.Close(); err != nil {
 		t.Fatalf("outbound Close() error: %v", err)
+	}
+}
+
+func TestSingboxBuilder_RejectsWireGuard(t *testing.T) {
+	b := newTestSingboxBuilder(t)
+	defer b.Close()
+
+	raw := json.RawMessage(`{
+		"type":"wireguard",
+		"tag":"test-wg",
+		"server":"127.0.0.1",
+		"server_port":2480,
+		"local_address":["172.16.0.2/32","fd01::1/128"],
+		"private_key":"eCtXsJZ27+4PbhDkHnB923tkUn2Gj59wZw5wFA75MnU=",
+		"peer_public_key":"Cr8hWlKvtDt7nrvf+f0brNQQzabAqrjfBvas9pmowjo="
+	}`)
+	if _, err := b.Build(raw); !errors.Is(err, errWireGuardUnsupported) {
+		t.Fatalf("Build(wireguard) error: got %v, want %v", err, errWireGuardUnsupported)
 	}
 }
 
@@ -471,19 +489,6 @@ func TestSingboxBuilder_ParseExtendedProtocols(t *testing.T) {
 				"username":"user",
 				"password":"pass"
 			}`),
-		},
-		{
-			name: "wireguard",
-			raw: json.RawMessage(`{
-				"type":"wireguard",
-				"tag":"test-wg",
-				"server":"127.0.0.1",
-				"server_port":2480,
-				"local_address":["172.16.0.2/32","fd01::1/128"],
-				"private_key":"eCtXsJZ27+4PbhDkHnB923tkUn2Gj59wZw5wFA75MnU=",
-				"peer_public_key":"Cr8hWlKvtDt7nrvf+f0brNQQzabAqrjfBvas9pmowjo="
-			}`),
-			missingFeatureHint: "WireGuard is not included in this build",
 		},
 		{
 			name: "hysteria",
@@ -592,19 +597,6 @@ func TestSingboxBuilder_ParseDomainServerProtocols(t *testing.T) {
 			}`),
 		},
 		{
-			name: "wireguard-domain",
-			raw: json.RawMessage(`{
-				"type":"wireguard",
-				"tag":"test-wg-domain",
-				"server":"wg.example.com",
-				"server_port":2480,
-				"local_address":["172.16.0.2/32","fd01::1/128"],
-				"private_key":"eCtXsJZ27+4PbhDkHnB923tkUn2Gj59wZw5wFA75MnU=",
-				"peer_public_key":"Cr8hWlKvtDt7nrvf+f0brNQQzabAqrjfBvas9pmowjo="
-			}`),
-			missingFeatureHint: "WireGuard is not included in this build",
-		},
-		{
 			name: "ssh-domain",
 			raw: json.RawMessage(`{
 				"type":"ssh",
@@ -710,13 +702,11 @@ func (t *staticDNSTransport) Dependencies() []string {
 	return nil
 }
 
-func (t *staticDNSTransport) Start(stage adapter.StartStage) error {
+func (t *staticDNSTransport) Start(adapter.StartStage, *adapter.Scope) error {
 	return nil
 }
 
-func (t *staticDNSTransport) Close() error {
-	return nil
-}
+func (t *staticDNSTransport) Reset() {}
 
 func (t *staticDNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
 	t.calls.Add(1)
@@ -726,15 +716,15 @@ func (t *staticDNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*
 	return t.response.Copy(), nil
 }
 
+func (t *staticDNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(*mDNS.Msg, error)) {
+	callback(t.Exchange(ctx, message))
+}
+
 type stubDNSTransportManager struct {
 	transports map[string]adapter.DNSTransport
 }
 
-func (m *stubDNSTransportManager) Start(stage adapter.StartStage) error {
-	return nil
-}
-
-func (m *stubDNSTransportManager) Close() error {
+func (m *stubDNSTransportManager) Start(adapter.StartStage, *adapter.Scope) error {
 	return nil
 }
 

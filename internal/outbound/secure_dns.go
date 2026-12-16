@@ -147,7 +147,7 @@ func parseCustomDNSUpstream(raw string, tag string) (secureDNSTransportSpec, boo
 
 	needsLocalResolver := strings.EqualFold(bootstrap, localDNSTransportTag) || dnsUpstreamHostNeedsBootstrap(host)
 	remoteOptions := option.RemoteDNSServerOptions{
-		LocalDNSServerOptions: option.LocalDNSServerOptions{
+		RawLocalDNSServerOptions: option.RawLocalDNSServerOptions{
 			DialerOptions: option.DialerOptions{},
 		},
 		DNSServerAddressOptions: option.DNSServerAddressOptions{
@@ -156,7 +156,7 @@ func parseCustomDNSUpstream(raw string, tag string) (secureDNSTransportSpec, boo
 		},
 	}
 	if needsLocalResolver {
-		remoteOptions.LocalDNSServerOptions.DialerOptions.DomainResolver = &option.DomainResolveOptions{
+		remoteOptions.RawLocalDNSServerOptions.DialerOptions.DomainResolver = &option.DomainResolveOptions{
 			Server: localDNSTransportTag,
 		}
 	}
@@ -314,12 +314,17 @@ func (t *secureDNSFailoverTransport) Dependencies() []string {
 	return append([]string(nil), t.upstreamTags...)
 }
 
-func (t *secureDNSFailoverTransport) Start(stage adapter.StartStage) error {
+func (t *secureDNSFailoverTransport) Start(adapter.StartStage, *adapter.Scope) error {
 	return nil
 }
 
-func (t *secureDNSFailoverTransport) Close() error {
-	return nil
+// Reset is a no-op: the transport manager resets each upstream transport.
+func (t *secureDNSFailoverTransport) Reset() {}
+
+func (t *secureDNSFailoverTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(*mDNS.Msg, error)) {
+	go func() {
+		callback(t.Exchange(ctx, message))
+	}()
 }
 
 func (t *secureDNSFailoverTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
